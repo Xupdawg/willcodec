@@ -1,0 +1,14 @@
+mono.wav 32044 6827 encode 0.010s decode 0.003s; exact match
+stereo.wav 32812 2252 encode 0.008s decode 0.006s; exact match
+sample-00.wav 187404 112641 encode 0.015s decode 0.003s; exact match
+sample-01.wav 154124 93701 encode 0.009s decode 0.005s; exact match
+sample-02.wav 399564 249239 encode 0.025s decode 0.017s; exact match
+sample-03.wav 316844 189424 encode 0.025s decode 0.008s; exact match
+sample-04.wav 940844 568101 encode 0.036s decode 0.018s; exact match
+sample-05.wav 320684 148262 encode 0.020s decode 0.005s; exact match
+sample-06.wav 320684 181313 encode 0.011s decode 0.005s; exact match
+sample-07.wav 318764 109166 encode 0.011s decode 0.011s; exact match
+sample-08.wav 212044 109254 encode 0.010s decode 0.010s; exact match
+sample-09.wav 534924 335340 encode 0.031s decode 0.006s; exact match
+timing.wav 18527244 10478468 encode 0.659s decode 0.194s; exact match
+All native tests passed.

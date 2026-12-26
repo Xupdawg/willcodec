@@ -1,0 +1,83 @@
+// Put this after FlutterFlow's automatic imports.
+// Custom action: benchmarkcodec
+// Arguments: none; Return type: JSON
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:willcodec/willcodec.dart';
+
+Future<dynamic> benchmarkcodec() async {
+  Directory? temp;
+  try {
+    if (!Willcodec.supported) {
+      return {'success': false, 'status': 'unsupportedplatform'};
+    }
+    final userid = SupaFlow.client.auth.currentUser?.id;
+    if (userid == null) {
+      return {'success': false, 'status': 'notauthenticated'};
+    }
+    final root = await getApplicationDocumentsDirectory();
+    final prefix = '${userid}_';
+    File? source;
+    DateTime? newest;
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is! File) continue;
+      final name = entry.uri.pathSegments.last;
+      if (!name.startsWith(prefix) ||
+          !RegExp(r'^[a-f0-9]{32}\.wav$').hasMatch(
+              name.substring(prefix.length))) continue;
+      final modified = await entry.lastModified();
+      if (newest == null || modified.isAfter(newest)) {
+        newest = modified;
+        source = entry;
+      }
+    }
+    if (source == null) {
+      return {'success': false, 'status': 'norecordings'};
+    }
+    final originalbytes = await source.length();
+    final originalhash = (await sha256.bind(source.openRead()).first).toString();
+    temp = await (await getTemporaryDirectory()).createTemp('willcodec-');
+    final encoded = File('${temp.path}/encoded.flac');
+    final restored = File('${temp.path}/restored.wav');
+
+    final timer = Stopwatch()..start();
+    final encodestatus = await Willcodec.encode(source.path, encoded.path);
+    timer.stop();
+    final encodems = timer.elapsedMilliseconds;
+    if (encodestatus != 0) {
+      return {'success': false, 'status': 'encodefailed',
+              'codecstatus': encodestatus, 'originalbytes': originalbytes};
+    }
+    final encodedbytes = await encoded.length();
+    timer..reset()..start();
+    final decodestatus = await Willcodec.decode(encoded.path, restored.path);
+    timer.stop();
+    final decodems = timer.elapsedMilliseconds;
+    if (decodestatus != 0) {
+      return {'success': false, 'status': 'decodefailed',
+              'codecstatus': decodestatus};
+    }
+    final restoredhash = (await sha256.bind(restored.openRead()).first).toString();
+    final exactmatch = originalhash == restoredhash;
+    return {
+      'success': exactmatch,
+      'status': exactmatch ? 'verified' : 'checksummismatch',
+      'originalbytes': originalbytes,
+      'compressedbytes': encodedbytes,
+      'savingspercent': 100 * (1 - encodedbytes / originalbytes),
+      'encodems': encodems,
+      'decodems': decodems,
+      'exactmatch': exactmatch,
+    };
+  } catch (error) {
+    return {'success': false, 'status': 'benchmarkfailed',
+            'exceptiontype': error.runtimeType.toString()};
+  } finally {
+    if (temp != null) {
+      try {
+        await temp.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+}

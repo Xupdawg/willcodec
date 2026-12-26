@@ -1,0 +1,8 @@
+.dart_tool/
+build/
+pubspec.lock
+*.so
+*.dylib
+*.dll
+*.flac
+*.wav

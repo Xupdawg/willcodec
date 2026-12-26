@@ -1,0 +1,112 @@
+name: Willcodec - Verify package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: willcodec-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Native and Dart tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+      - name: Native C regression
+        run: python3 test/test_native.py
+      - name: Resolve and analyze package
+        run: |
+          flutter pub get
+          dart analyze --fatal-infos
+      - name: Test Dart FFI file API
+        run: dart run test/test_file_api.dart
+
+  mobile:
+    name: Build ${{ matrix.platform }} probe
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            runner: ubuntu-latest
+          - platform: ios
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+      - name: Set up Java for Android
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create minimal Flutter probe
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/willcodec_probe"
+          flutter create --platforms="$PLATFORM" --project-name willcodec_probe --org com.will.codec "$probe"
+          cd "$probe"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path("pubspec.yaml")
+          text=p.read_text()
+          key="\ndependencies:\n"
+          assert text.count(key)==1
+          text=text.replace(key,key+"  willcodec:\n    path: "+json.dumps(os.environ["GITHUB_WORKSPACE"])+"\n  crypto: ^3.0.6\n",1)
+          p.write_text(text)
+          PY
+          cp "$GITHUB_WORKSPACE/test/test_file_api.dart" lib/codec_test.dart
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'codec_test.dart' as codec;
+
+          Future<void> main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            String message;
+            try {
+              await codec.main();
+              message = 'Codec recovery tests passed';
+            } catch (error) {
+              message = 'Codec recovery failed: ${error.runtimeType}';
+            }
+            runApp(MaterialApp(home: Scaffold(body: Center(child: Text(message)))));
+          }
+          DART
+          flutter pub get
+      - name: Build ARM64 Android APK
+        if: matrix.platform == 'android'
+        run: |
+          cd "$RUNNER_TEMP/willcodec_probe"
+          flutter build apk --release --target-platform android-arm64
+      - name: Build unsigned iOS application
+        if: matrix.platform == 'ios'
+        run: |
+          cd "$RUNNER_TEMP/willcodec_probe"
+          flutter build ios --release --no-codesign
