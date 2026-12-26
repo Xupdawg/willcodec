@@ -11,16 +11,17 @@ void check(bool ok, String message) {
 Future<String> hash(File f) async =>
     (await sha256.bind(f.openRead()).first).toString();
 
-Future<void> writewav(File file) async {
+Future<void> writewav(File file, {bool padded = false}) async {
   const frames = 160000;
-  final buffer = ByteData(44);
+  final headerbytes = padded ? 4096 : 44;
+  final buffer = ByteData(headerbytes);
   void tag(int offset, String value) {
     for (var i = 0; i < value.length; i++) {
       buffer.setUint8(offset + i, value.codeUnitAt(i));
     }
   }
   tag(0, 'RIFF');
-  buffer.setUint32(4, 36 + frames * 2, Endian.little);
+  buffer.setUint32(4, headerbytes - 8 + frames * 2, Endian.little);
   tag(8, 'WAVEfmt ');
   buffer.setUint32(16, 16, Endian.little);
   buffer.setUint16(20, 1, Endian.little);
@@ -29,8 +30,15 @@ Future<void> writewav(File file) async {
   buffer.setUint32(28, 32000, Endian.little);
   buffer.setUint16(32, 2, Endian.little);
   buffer.setUint16(34, 16, Endian.little);
-  tag(36, 'data');
-  buffer.setUint32(40, frames * 2, Endian.little);
+  if (padded) {
+    tag(36, 'FLLR');
+    buffer.setUint32(40, 4044, Endian.little);
+    for (var i = 44; i < 4088; i++) {
+      buffer.setUint8(i, i % 251);
+    }
+  }
+  tag(headerbytes - 8, 'data');
+  buffer.setUint32(headerbytes - 4, frames * 2, Endian.little);
   final out = await file.open(mode: FileMode.write);
   try {
     await out.writeFrom(buffer.buffer.asUint8List());
@@ -69,6 +77,23 @@ Future<void> main() async {
     );
     check(await hash(File(restored.path)) == originalhash, 'Restored bytes differ.');
     check(await hash(source) == originalhash, 'Original file changed.');
+
+    // iOS recorder: 4096-byte WAV prefix, including nonzero filler.
+    final iphone = File('${work.path}/iphone.wav');
+    await writewav(iphone, padded: true);
+    final iphonehash = await hash(iphone);
+    final iphoneprepared = await Willcodec.preparefile(
+      input: iphone.path, stagingdirectory: work.path,
+      kind: 'audio', maxoriginalbytes: maxsize,
+    );
+    check(iphoneprepared.encoding == 'flac', 'iPhone WAV must compress.');
+    final iphonerestored = await Willcodec.restorefile(
+      input: iphoneprepared.path, stagingdirectory: work.path,
+      metadata: iphoneprepared.metadata, maxoriginalbytes: maxsize,
+    );
+    check(await hash(File(iphonerestored.path)) == iphonehash,
+        'iPhone WAV exact recovery failed.');
+    check(await hash(iphone) == iphonehash, 'iPhone original changed.');
 
     for (final altered in [
       {...prepared.metadata, 'originalsizebytes': maxsize + 1},

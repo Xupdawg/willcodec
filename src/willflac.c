@@ -3,9 +3,11 @@
 #include "willflac.h"
 #include <FLAC/stream_encoder.h>
 #include <FLAC/stream_decoder.h>
+#include <FLAC/metadata.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,6 +15,9 @@
 #define BLOCK_FRAMES 4096u
 #define MAX_CHANNELS 2u
 #define MAX_DATA_BYTES (UINT32_MAX-36u)
+#define MAX_WAV_PREFIX 65536u
+#define MAX_FLAC_METADATA (128u*1024u)
+#define WRAPPER_ID "WIL1"
 
 static uint16_t le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0]|((uint16_t)p[1]<<8));
@@ -34,6 +39,82 @@ static int wav_header(uint8_t h[44],uint32_t rate,unsigned channels,uint64_t fra
     put16(h+32,(uint16_t)(2*channels));put16(h+34,16);
     memcpy(h+36,"data",4);put32(h+40,size);
     return 1;
+}
+
+/* A bounded RIFF/WAVE prefix with a single PCM fmt and terminal data chunk.
+ * Unknown ancillary chunks (including padding) are preserved verbatim.
+ * Unsupported formats, oversized prefixes and trailing chunks fall back.
+ */
+typedef struct {
+    uint32_t rate;
+    unsigned channels;
+    size_t prefix_bytes;
+    uint64_t frames;
+} wav_info;
+
+static int parse_wav_prefix(const uint8_t *h,size_t n,uint64_t file_size,wav_info *w) {
+    if(n<44||file_size<44||memcmp(h,"RIFF",4)||memcmp(h+8,"WAVE",4)||
+       (uint64_t)le32(h+4)+8u!=file_size)return 0;
+    const uint8_t *fmt=NULL;
+    for(size_t pos=12;pos+8<=n;){
+        uint32_t size=le32(h+pos+4);
+        size_t body=pos+8;
+        if(!memcmp(h+pos,"data",4)){
+            uint8_t canonical[44];
+            if(!fmt||!size||body>MAX_WAV_PREFIX||
+               (uint64_t)body+size!=file_size)return 0;
+            unsigned channels=le16(fmt+2);
+            uint32_t rate=le32(fmt+4);
+            if(channels<1||channels>MAX_CHANNELS||size%(2*channels))return 0;
+            uint64_t frames=size/(2*channels);
+            if(!wav_header(canonical,rate,channels,frames)||
+               memcmp(fmt,canonical+20,16))return 0;
+            *w=(wav_info){rate,channels,body,frames};
+            return 1;
+        }
+        uint64_t next=(uint64_t)body+size+(size&1u);
+        if(next>n)return 0;
+        if(!memcmp(h+pos,"fmt ",4)){
+            if(fmt||size!=16)return 0;
+            fmt=h+body;
+        }
+        pos=(size_t)next;
+    }
+    return 0;
+}
+
+/* Standard FLAC APPLICATION metadata stores the original WAV prefix for
+ * noncanonical files. Inspect it with a fixed cap before invoking libFLAC,
+ * which can otherwise allocate an arbitrary application payload.
+ */
+static int read_wrapper(FILE *in,uint8_t **prefix,size_t *prefix_bytes) {
+    struct stat st;
+    uint8_t h[4],id[4];
+    if(fstat(fileno(in),&st)||!S_ISREG(st.st_mode)||st.st_size<42||
+       fread(h,1,4,in)!=4||memcmp(h,"fLaC",4))return 0;
+    uint64_t pos=4, length=(uint64_t)st.st_size;
+    for(unsigned blocks=0;blocks<256;++blocks){
+        if(length-pos<4||fread(h,1,4,in)!=4)return 0;
+        unsigned type=h[0]&127u, last=h[0]&128u;
+        uint32_t size=((uint32_t)h[1]<<16)|((uint32_t)h[2]<<8)|h[3];
+        pos+=4;
+        if(size>length-pos||pos+size>MAX_FLAC_METADATA||
+           (blocks==0&&(type!=0||size!=34))||
+           (blocks!=0&&type==0)||type==127)return 0;
+        if(type==FLAC__METADATA_TYPE_APPLICATION){
+            if(size<4||fread(id,1,4,in)!=4)return 0;
+            if(!memcmp(id,WRAPPER_ID,4)){
+                if(*prefix||size-4<44||size-4>MAX_WAV_PREFIX)return 0;
+                *prefix_bytes=size-4;
+                *prefix=malloc(*prefix_bytes);
+                if(!*prefix||fread(*prefix,1,*prefix_bytes,in)!=*prefix_bytes)return 0;
+            }
+        }
+        pos+=size;
+        if(last)return pos<length&&fseeko(in,0,SEEK_SET)==0;
+        if(fseeko(in,(off_t)pos,SEEK_SET)!=0)return 0;
+    }
+    return 0;
 }
 
 static FILE *new_output(const char *path) {
@@ -70,19 +151,26 @@ int willflac_encode(const char *input,const char *output) {
     int status=WILLFLAC_INPUT_IO, initialized=0;
     FILE *in=NULL,*out=NULL;
     FLAC__StreamEncoder *enc=NULL;
-    uint8_t h[44],canonical[44],raw[BLOCK_FRAMES*MAX_CHANNELS*2];
+    uint8_t *prefix=NULL,canonical[44],raw[BLOCK_FRAMES*MAX_CHANNELS*2];
+    FLAC__StreamMetadata *wrapper=NULL;
+    FLAC__StreamMetadata *blocks[1]={NULL};
     FLAC__int32 pcm[BLOCK_FRAMES*MAX_CHANNELS];
     struct stat st;
     if(!input||!output||(in=fopen(input,"rb"))==NULL)goto done;
     if(fstat(fileno(in),&st)||!S_ISREG(st.st_mode))goto done;
     status=WILLFLAC_UNSUPPORTED_WAV;
-    if(fread(h,1,sizeof h,in)!=sizeof h)goto done;
-    uint32_t rate=le32(h+24),bytes=le32(h+40);
-    unsigned channels=le16(h+22);
-    if(channels<1||channels>MAX_CHANNELS||bytes%(2*channels))goto done;
-    uint64_t frames=bytes/(2*channels);
-    if(!wav_header(canonical,rate,channels,frames)||memcmp(h,canonical,44)||
-       st.st_size!=(off_t)(44ull+bytes))goto done;
+    if(st.st_size<44)goto done;
+    size_t headbytes=st.st_size>MAX_WAV_PREFIX?MAX_WAV_PREFIX:(size_t)st.st_size;
+    prefix=malloc(headbytes);
+    if(!prefix){status=WILLFLAC_INPUT_IO;goto done;}
+    if(fread(prefix,1,headbytes,in)!=headbytes){status=WILLFLAC_INPUT_IO;goto done;}
+    wav_info w;
+    if(!parse_wav_prefix(prefix,headbytes,(uint64_t)st.st_size,&w))goto done;
+    uint32_t rate=w.rate;
+    unsigned channels=w.channels;
+    uint64_t frames=w.frames;
+    if(!wav_header(canonical,rate,channels,frames))goto done;
+    if(fseeko(in,(off_t)w.prefix_bytes,SEEK_SET)!=0){status=WILLFLAC_INPUT_IO;goto done;}
     status=WILLFLAC_OUTPUT_IO;
     out=new_output(output);
     if(!out)goto done;
@@ -94,6 +182,15 @@ int willflac_encode(const char *input,const char *output) {
        !FLAC__stream_encoder_set_compression_level(enc,5)||
        !FLAC__stream_encoder_set_verify(enc,true)||
        !FLAC__stream_encoder_set_total_samples_estimate(enc,frames))goto done;
+    if(w.prefix_bytes!=44||memcmp(prefix,canonical,44)){
+        wrapper=FLAC__metadata_object_new(FLAC__METADATA_TYPE_APPLICATION);
+        if(!wrapper)goto done;
+        memcpy(wrapper->data.application.id,WRAPPER_ID,4);
+        if(!FLAC__metadata_object_application_set_data(wrapper,prefix,(uint32_t)w.prefix_bytes,true))goto done;
+        blocks[0]=wrapper;
+        if(!FLAC__stream_encoder_set_metadata(enc,blocks,1))goto done;
+    }
+    free(prefix);prefix=NULL;
     if(FLAC__stream_encoder_init_stream(enc,enc_write,enc_seek,enc_tell,NULL,out)!=
        FLAC__STREAM_ENCODER_INIT_STATUS_OK)goto done;
     initialized=1;
@@ -115,6 +212,8 @@ int willflac_encode(const char *input,const char *output) {
     status=WILLFLAC_OK;
 done:
     if(enc){if(initialized)FLAC__stream_encoder_finish(enc);FLAC__stream_encoder_delete(enc);}
+    if(wrapper)FLAC__metadata_object_delete(wrapper);
+    free(prefix);
     if(in)fclose(in);
     if(out){if(!close_output(out)&&status==WILLFLAC_OK)status=WILLFLAC_OUTPUT_IO;
             if(status!=WILLFLAC_OK)unlink(output);}
@@ -124,6 +223,8 @@ done:
 typedef struct {
     FILE *out;
     uint64_t total, written, expectedbytes;
+    uint8_t *prefix;
+    size_t prefix_bytes;
     uint32_t rate;
     unsigned channels;
     int header, error;
@@ -139,10 +240,25 @@ static void dec_metadata(const FLAC__StreamDecoder *d,const FLAC__StreamMetadata
        !wav_header(h,i->sample_rate,i->channels,i->total_samples)){
         s->error=WILLFLAC_DECODER_ERROR;return;
     }
-    if (s->expectedbytes && ((uint64_t)le32(h+40)+44u)!=s->expectedbytes) {
+    const uint8_t *header=h;
+    size_t header_bytes=44;
+    uint64_t pcm_bytes=le32(h+40);
+    if(s->prefix){
+        wav_info w;
+        if(!parse_wav_prefix(s->prefix,s->prefix_bytes,
+                            (uint64_t)s->prefix_bytes+pcm_bytes,&w)||
+           w.prefix_bytes!=s->prefix_bytes||w.frames!=i->total_samples||
+           w.channels!=i->channels||w.rate!=i->sample_rate){
+            s->error=WILLFLAC_DECODER_ERROR;return;
+        }
+        header=s->prefix;header_bytes=s->prefix_bytes;
+    }
+    if(s->expectedbytes&&header_bytes+pcm_bytes!=s->expectedbytes){
         s->error=WILLFLAC_DECODER_ERROR;return;
     }
-    if(fwrite(h,1,44,s->out)!=44){s->error=WILLFLAC_OUTPUT_IO;return;}
+    if(fwrite(header,1,header_bytes,s->out)!=header_bytes){
+        s->error=WILLFLAC_OUTPUT_IO;return;
+    }
     s->header=1;s->total=i->total_samples;s->rate=i->sample_rate;s->channels=i->channels;
 }
 static FLAC__StreamDecoderWriteStatus dec_write(const FLAC__StreamDecoder *d,
@@ -175,23 +291,30 @@ static void dec_error(const FLAC__StreamDecoder *d,FLAC__StreamDecoderErrorStatu
 }
 int willflac_decode_bounded(const char *input,const char *output,uint64_t expectedbytes) {
     if(!input||!output)return WILLFLAC_INPUT_IO;
-    FILE *test=fopen(input,"rb");
-    if(!test)return WILLFLAC_INPUT_IO;
-    fclose(test);
+    FILE *in=fopen(input,"rb");
+    if(!in)return WILLFLAC_INPUT_IO;
     decode_state s={0};
     s.expectedbytes=expectedbytes;
+    if(!read_wrapper(in,&s.prefix,&s.prefix_bytes)){
+        free(s.prefix);fclose(in);return WILLFLAC_DECODER_ERROR;
+    }
     s.out=new_output(output);
-    if(!s.out)return WILLFLAC_OUTPUT_IO;
+    if(!s.out){free(s.prefix);fclose(in);return WILLFLAC_OUTPUT_IO;}
     int ok=0, status=WILLFLAC_DECODER_ERROR;
     FLAC__StreamDecoder *dec=FLAC__stream_decoder_new();
-    if(dec&&FLAC__stream_decoder_set_md5_checking(dec,true)&&
-       FLAC__stream_decoder_init_file(dec,input,dec_write,dec_metadata,dec_error,&s)==
-       FLAC__STREAM_DECODER_INIT_STATUS_OK){
-        ok=FLAC__stream_decoder_process_until_end_of_stream(dec);
-        int finished=FLAC__stream_decoder_finish(dec);
-        if(ok&&finished&&!s.error&&s.header&&s.written==s.total)status=WILLFLAC_OK;
+    if(dec&&FLAC__stream_decoder_set_md5_checking(dec,true)){
+        FLAC__StreamDecoderInitStatus init=FLAC__stream_decoder_init_FILE(
+            dec,in,dec_write,dec_metadata,dec_error,&s);
+        in=NULL; /* libFLAC now owns the input file, including on init failure. */
+        if(init==FLAC__STREAM_DECODER_INIT_STATUS_OK){
+            ok=FLAC__stream_decoder_process_until_end_of_stream(dec);
+            int finished=FLAC__stream_decoder_finish(dec);
+            if(ok&&finished&&!s.error&&s.header&&s.written==s.total)status=WILLFLAC_OK;
+        }
     }
     if(dec)FLAC__stream_decoder_delete(dec);
+    if(in)fclose(in);
+    free(s.prefix);
     if(s.error)status=s.error;
     if(!close_output(s.out)&&status==WILLFLAC_OK)status=WILLFLAC_OUTPUT_IO;
     if(status!=WILLFLAC_OK)unlink(output);
